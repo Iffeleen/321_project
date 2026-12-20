@@ -1,0 +1,669 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..cecb943 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,13 @@ UPROGS=\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_ps\
++    $U/_sleep\
++	$U/_pstest\
++	$U/_pscount\
++    $U/_psstat\
++	$U/_psinfo\
++	$U/_psfilter\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -172,7 +179,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..f5a4a69 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -701,3 +701,144 @@ procdump(void)
+     printk("\n");
+   }
+ }
++int
++proccount(void)
++{
++    int count = 0;
++    struct proc *p;
++
++    for(p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++
++        if(p->state != UNUSED){
++            count++;
++        }
++
++        release(&p->lock);
++    }
++
++    return count;
++}
++void
++procstat(void)
++{
++    int unused = 0;
++    int used = 0;
++    int sleeping = 0;
++    int runnable = 0;
++    int running = 0;
++    int zombie = 0;
++    int allocated;
++    struct proc *p;
++
++    for(p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++
++        switch(p->state){
++
++        case UNUSED:
++            unused++;
++            break;
++
++        case USED:
++            used++;
++            break;
++
++        case SLEEPING:
++            sleeping++;
++            break;
++
++        case RUNNABLE:
++            runnable++;
++            break;
++
++        case RUNNING:
++            running++;
++            break;
++
++        case ZOMBIE:
++            zombie++;
++            break;
++        }
++
++        release(&p->lock);
++    }
++
++    allocated = used + sleeping + runnable
++                + running + zombie;
++
++    printk("Process Table Statistics\n");
++    printk("Total Process Slots : %d\n", NPROC);
++    printk("Allocated Processes : %d\n", allocated);
++    printk("USED                : %d\n", used);
++    printk("SLEEPING            : %d\n", sleeping);
++    printk("RUNNABLE            : %d\n", runnable);
++    printk("RUNNING             : %d\n", running);
++    printk("ZOMBIE              : %d\n", zombie);
++    printk("UNUSED              : %d\n", unused);
++}
++
++// ---- Eshika: psinfo / psfilter ----
++
++// Readable name for a process state.
++static char *
++procstatename(enum procstate s)
++{
++  switch(s){
++  case UNUSED:   return "UNUSED";
++  case USED:     return "USED";
++  case SLEEPING: return "SLEEPING";
++  case RUNNABLE: return "RUNNABLE";
++  case RUNNING:  return "RUNNING";
++  case ZOMBIE:   return "ZOMBIE";
++  }
++  return "UNKNOWN";
++}
++
++// Print one process by PID. Returns 0 if found, -1 if invalid or not found.
++int
++procinfo(int pid)
++{
++  struct proc *p;
++
++  if(pid <= 0)
++    return -1;
++
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->state != UNUSED && p->pid == pid){
++      printk("Process ID    : %d\n", p->pid);
++      printk("Process Name  : %s\n", p->name);
++      printk("Process State : %s\n", procstatename(p->state));
++      printk("Memory Size   : %lu bytes\n", p->sz);
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
++// Print every process in the given state (1-5).
++// Returns the number of matches, or -1 for an invalid state.
++int
++procfilter(int state)
++{
++  struct proc *p;
++  int count = 0;
++
++  if(state < USED || state > ZOMBIE)
++    return -1;
++
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->state == state){
++      if(count == 0)
++        printk("PID\tSTATE\t\tNAME\n");
++      printk("%d\t%s\t%s\n", p->pid, procstatename(p->state), p->name);
++      count++;
++    }
++    release(&p->lock);
++  }
++  return count;
++}
+\ No newline at end of file
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..b960576 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -84,6 +84,10 @@ argstr(int n, char *buf, int max)
+ extern uint64 sys_fork(void);
+ extern uint64 sys_exit(void);
+ extern uint64 sys_wait(void);
++extern uint64 sys_pscount(void);
++extern uint64 sys_psstat(void);
++extern uint64 sys_ps(void);
++extern uint64 sys_sleep(void);
+ extern uint64 sys_pipe(void);
+ extern uint64 sys_read(void);
+ extern uint64 sys_kill(void);
+@@ -103,6 +107,10 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_psinfo(void);
++extern uint64 sys_psfilter(void);
++
++
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +138,12 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_ps]     = sys_ps,
++  [SYS_sleep]  = sys_sleep,
++  [SYS_pscount] = sys_pscount,
++  [SYS_psstat]  = sys_psstat,
++  [SYS_psinfo]   = sys_psinfo,
++  [SYS_psfilter] = sys_psfilter,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..c468eaa 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,9 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_ps     23
++#define SYS_sleep  24
++#define SYS_psinfo    25
++#define SYS_psfilter  26
++#define SYS_pscount   27
++#define SYS_psstat    28
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..bc85afc 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -6,6 +6,10 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "vm.h"
++extern int proccount(void);
++extern void procstat(void);
++extern int procinfo(int);
++extern int procfilter(int);
+ 
+ uint64
+ sys_exit(void)
+@@ -110,3 +114,79 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++uint64
++sys_ps(void)
++{
++  procdump();
++  return 0;
++}
++extern uint ticks;
++extern struct spinlock tickslock;
++
++uint64
++sys_sleep(void)
++{
++  int n;
++  uint ticks0;
++
++  argint(0, &n);
++
++  if(n <= 0){
++    return 0;
++  }
++
++  acquire(&tickslock);
++  ticks0 = ticks;
++  release(&tickslock);
++
++  while(1){
++
++    if(killed(myproc())){
++      return -1;
++    }
++
++    acquire(&tickslock);
++
++    if(ticks - ticks0 >= (uint)n){
++      release(&tickslock);
++      break;
++    }
++
++    release(&tickslock);
++
++    yield();
++  }
++
++  return 0;
++}
++uint64
++sys_pscount(void)
++{
++    return proccount();
++}
++
++uint64
++sys_psstat(void)
++{
++    procstat();
++    return 0;
++}
++uint64
++sys_psinfo(void)
++{
++    int pid;
++
++    argint(0, &pid);
++
++    return procinfo(pid);
++}
++
++uint64
++sys_psfilter(void)
++{
++    int state;
++
++    argint(0, &state);
++
++    return procfilter(state);
++}
+diff --git a/user/ps.c b/user/ps.c
+new file mode 100644
+index 0000000..65233af
+--- /dev/null
++++ b/user/ps.c
+@@ -0,0 +1,8 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int main(void)
++{
++  ps();
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/pscount.c b/user/pscount.c
+new file mode 100644
+index 0000000..f3fcd8f
+--- /dev/null
++++ b/user/pscount.c
+@@ -0,0 +1,19 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++    int count;
++
++    if(argc != 1){
++        printf("Usage: pscount\n");
++        exit(1);
++    }
++
++    count = pscount();
++
++    printf("Total allocated processes: %d\n", count);
++
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/psfilter.c b/user/psfilter.c
+new file mode 100644
+index 0000000..3289592
+--- /dev/null
++++ b/user/psfilter.c
+@@ -0,0 +1,59 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++static void
++usage(void)
++{
++  printf("Usage: psfilter <state>\n");
++  printf("  1 = USED\n");
++  printf("  2 = SLEEPING\n");
++  printf("  3 = RUNNABLE\n");
++  printf("  4 = RUNNING\n");
++  printf("  5 = ZOMBIE\n");
++}
++
++// Accept only a whole number from 1 to 5. Returns -1 if invalid.
++static int
++parse_state(const char *s)
++{
++  int v = 0;
++
++  if(s[0] == '\0')
++    return -1;
++  for(int i = 0; s[i]; i++){
++    if(s[i] < '0' || s[i] > '9')
++      return -1;
++    v = v * 10 + (s[i] - '0');
++    if(v > 5)
++      return -1;  // stop early, so huge numbers cannot overflow
++  }
++  return v >= 1 ? v : -1;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int state, count;
++
++  if(argc != 2){
++    usage();
++    exit(1);
++  }
++
++  state = parse_state(argv[1]);
++  if(state < 0){
++    printf("Error: state must be a number from 1 to 5.\n");
++    usage();
++    exit(1);
++  }
++
++  count = psfilter(state);
++  if(count < 0){
++    printf("Error: invalid state.\n");
++    exit(1);
++  }
++  if(count == 0)
++    printf("No matching processes found.\n");
++  printf("Total matching processes: %d\n", count);
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/psinfo.c b/user/psinfo.c
+new file mode 100644
+index 0000000..7a0834a
+--- /dev/null
++++ b/user/psinfo.c
+@@ -0,0 +1,46 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++#define INT_MAX 2147483647
++
++// Parse a whole positive decimal number (1..INT_MAX). Returns -1 if invalid.
++static int
++parse_pid(const char *s)
++{
++  int v = 0;
++
++  if(s[0] == '\0')
++    return -1;
++  for(int i = 0; s[i]; i++){
++    if(s[i] < '0' || s[i] > '9')
++      return -1;
++    int d = s[i] - '0';
++    if(v > INT_MAX / 10 || (v == INT_MAX / 10 && d > INT_MAX % 10))
++      return -1;  // would overflow
++    v = v * 10 + d;
++  }
++  return v >= 1 ? v : -1;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int pid;
++
++  if(argc != 2){
++    printf("Usage: psinfo <pid>\n");
++    exit(1);
++  }
++
++  pid = parse_pid(argv[1]);
++  if(pid < 0){
++    printf("Error: PID must be a positive integer (1 to %d).\n", INT_MAX);
++    exit(1);
++  }
++
++  if(psinfo(pid) < 0){
++    printf("Process with PID %d not found.\n", pid);
++    exit(1);
++  }
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/psstat.c b/user/psstat.c
+new file mode 100644
+index 0000000..7425dab
+--- /dev/null
++++ b/user/psstat.c
+@@ -0,0 +1,15 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++    if(argc != 1){
++        printf("Usage: psstat\n");
++        exit(1);
++    }
++
++    psstat();
++
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/pstest.c b/user/pstest.c
+new file mode 100644
+index 0000000..2845d4b
+--- /dev/null
++++ b/user/pstest.c
+@@ -0,0 +1,96 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++// Validate the number of children
++static int
++parse_child_count(const char *text)
++{
++  int value = 0;
++
++  if(text[0] == '\0')
++    return -1;
++
++  for(int i = 0; text[i] != '\0'; i++){
++
++    // Reject non-numerical characters
++    if(text[i] < '0' || text[i] > '9')
++      return -1;
++
++    value = value * 10 + (text[i] - '0');
++
++    // Reject values above 5
++    if(value > 5)
++      return -1;
++  }
++
++  if(value < 1)
++    return -1;
++
++  return value;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int n;
++  int created = 0;
++  int failed = 0;
++
++  // Check the number of arguments
++  if(argc != 2){
++    printf("Usage: pstest <n>\n");
++    exit(1);
++  }
++
++  // Validate the input
++  n = parse_child_count(argv[1]);
++
++  if(n < 0){
++    printf("Error: Number of children must be between 1 and 5.\n");
++    exit(1);
++  }
++
++  printf("Creating %d child processes...\n", n);
++
++  // Create child processes
++  for(int i = 0; i < n; i++){
++
++    int pid = fork();
++
++    // Handle fork failure
++    if(pid < 0){
++      printf("Error: fork failed.\n");
++      failed = 1;
++      break;
++    }
++
++    // Child process
++    if(pid == 0){
++
++      printf("Child created. PID: %d\n", getpid());
++
++      sleep(200);
++
++      exit(0);
++    }
++
++    // Parent process
++    created++;
++  }
++
++  // Collect all successfully created children
++  for(int i = 0; i < created; i++){
++
++    if(wait(0) < 0){
++      printf("Error: wait failed.\n");
++      exit(1);
++    }
++  }
++
++  if(failed)
++    exit(1);
++
++  printf("All child processes have terminated.\n");
++
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/sleep.c b/user/sleep.c
+new file mode 100644
+index 0000000..26fb80d
+--- /dev/null
++++ b/user/sleep.c
+@@ -0,0 +1,21 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++  if(argc != 2){
++    printf("Usage: sleep <ticks>\n");
++    exit(1);
++  }
++
++  int n = atoi(argv[1]);
++
++  if(n <= 0){
++    printf("Invalid argument\n");
++    exit(1);
++  }
++
++  sleep(n);
++
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index 29aad59..75435f3 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,12 @@ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);
+ int sync(void);
++int ps(void);
++int sleep(int);
++int psinfo(int);
++int psfilter(int);
++int pscount(void);
++int psstat(void);
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..956dd68 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,9 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("ps");
++entry("sleep");
++entry("psinfo");
++entry("psfilter");
++entry("pscount");
++entry("psstat");
